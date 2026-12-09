@@ -73,6 +73,32 @@ jobs:
       - name: Django tests with PostgreSQL
         run: python manage.py test --verbosity 2
 
+      - name: Restricted runtime with disposable PostgreSQL and TLS
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          tls_dir="$(mktemp -d "$RUNNER_TEMP/runtime-tls.XXXXXX")"
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 \
+            -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt" 2>/dev/null
+          docker cp "$tls_dir/server.key" "$POSTGRES_CONTAINER:/tmp/ev4-test.key"
+          docker cp "$tls_dir/server.crt" "$POSTGRES_CONTAINER:/tmp/ev4-test.crt"
+          docker exec -u root "$POSTGRES_CONTAINER" chown postgres:postgres /tmp/ev4-test.key /tmp/ev4-test.crt
+          docker exec -u root "$POSTGRES_CONTAINER" chmod 600 /tmp/ev4-test.key
+          psql_ci() {
+            docker exec -u postgres "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U ev4_ci -d ev4_ci "$@"
+          }
+          psql_ci -c "ALTER SYSTEM SET ssl_cert_file TO '/tmp/ev4-test.crt'"
+          psql_ci -c "ALTER SYSTEM SET ssl_key_file TO '/tmp/ev4-test.key'"
+          psql_ci -c 'ALTER SYSTEM SET ssl TO on'
+          psql_ci -c 'SELECT pg_reload_conf()'
+          for attempt in {1..10}; do
+            [[ "$(psql_ci -Atc 'SHOW ssl')" == "on" ]] && break
+            sleep 1
+          done
+          [[ "$(psql_ci -Atc 'SHOW ssl')" == "on" ]]
+          SCRUM20_DISPOSABLE_DB=1 PGSSLROOTCERT="$tls_dir/server.crt" python -m portal_empleado.runtime_integration
+
       - name: Production configuration smoke test
         env:
           DJANGO_ENV: production
