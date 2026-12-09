@@ -1,5 +1,5 @@
 import re
-from datetime import UTC
+from datetime import UTC, date
 
 from django.http import JsonResponse
 
@@ -21,6 +21,18 @@ def _entero(query, nombre, predeterminado, maximo):
     if not 1 <= numero <= maximo:
         raise ValueError
     return numero
+
+
+def _anio(query):
+    valores = query.getlist("anio")
+    if not valores:
+        return None
+    valor = valores[0]
+    if len(valores) != 1 or len(valor) != 4 or not re.fullmatch(r"[0-9]{4}", valor):
+        raise ValueError
+    if valor == "0000":
+        raise ValueError
+    return int(valor)
 
 
 def _respuesta(request, datos, *, status=200):
@@ -45,17 +57,21 @@ def listado(request):
         return _error(request, 403, "autenticacion_requerida", "Debes iniciar sesión.")
 
     try:
-        if set(request.GET) - {"pagina", "tamano"}:
+        if set(request.GET) - {"pagina", "tamano", "anio"}:
             raise ValueError
         pagina = _entero(request.GET, "pagina", 1, PAGINA_MAXIMA)
         tamano = _entero(request.GET, "tamano", 20, TAMANO_MAXIMO)
+        anio = _anio(request.GET)
     except ValueError:
         return _error(request, 400, "parametros_invalidos", "Los parámetros de consulta no son válidos.")
 
+    solicitudes = SolicitudVacaciones.objects.filter(empleado=request.user)
+    if anio is not None:
+        solicitudes = solicitudes.filter(fecha_inicio__range=(date(anio, 1, 1), date(anio, 12, 31)))
+
     inicio = (pagina - 1) * tamano
     filas = list(
-        SolicitudVacaciones.objects.filter(empleado=request.user)
-        .order_by("-fecha_solicitud", "-pk")
+        solicitudes.order_by("-fecha_solicitud", "-pk")
         .values("fecha_inicio", "fecha_termino", "fecha_solicitud")[inicio:inicio + tamano + 1]
     )
     resultados = [

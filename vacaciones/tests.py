@@ -276,3 +276,131 @@ class VacacionesAPITest(TestCase):
         datos = self.comprobar_json(api, 200)
         self.assertEqual(datos["resultados"][0]["fecha_inicio"], "2027-02-12")
         self.assertNotContains(api, "solicitud-ficticia-html")
+
+    def test_filtro_anio_clasifica_por_fecha_inicio_e_incluye_limites(self):
+        anterior = SolicitudVacaciones.objects.create(
+            empleado=self.a, fecha_inicio=date(2026, 12, 31),
+            fecha_termino=date(2027, 1, 2), motivo="ficticio",
+        )
+        fin = SolicitudVacaciones.objects.create(
+            empleado=self.a, fecha_inicio=date(2027, 12, 31),
+            fecha_termino=date(2028, 1, 2), motivo="ficticio",
+        )
+        inicio = self.crear(self.a, 1)
+        siguiente = SolicitudVacaciones.objects.create(
+            empleado=self.a, fecha_inicio=date(2028, 1, 1),
+            fecha_termino=date(2028, 1, 1), motivo="ficticio",
+        )
+        self.client.force_login(self.a)
+        for parametros, esperadas in (
+            ({}, [siguiente, inicio, fin, anterior, self.a1]),
+            ({"anio": "2026"}, [anterior]),
+            ({"anio": "2027"}, [inicio, fin, self.a1]),
+            ({"anio": "2028"}, [siguiente]),
+            ({"anio": "2029"}, []),
+        ):
+            with self.subTest(parametros=parametros):
+                respuesta = self.comprobar_json(self.client.get(self.url, parametros), 200)
+                self.assertEqual(set(respuesta), {"resultados", "paginacion"})
+                self.assertEqual(respuesta["resultados"], [{
+                    "fecha_inicio": solicitud.fecha_inicio.isoformat(),
+                    "fecha_termino": solicitud.fecha_termino.isoformat(),
+                    "fecha_solicitud": solicitud.fecha_solicitud.isoformat().replace("+00:00", "Z"),
+                } for solicitud in esperadas])
+                self.assertEqual(respuesta["paginacion"], {"pagina": 1, "tamano": 20, "hay_mas": False})
+
+    def test_filtro_anio_admite_los_extremos_del_calendario(self):
+        self.client.force_login(self.a)
+        for anio, limite in (("0001", date(1, 1, 1)), ("9999", date(9999, 12, 31))):
+            with self.subTest(anio=anio):
+                SolicitudVacaciones.objects.create(
+                    empleado=self.a, fecha_inicio=limite, fecha_termino=limite, motivo="ficticio"
+                )
+                datos = self.comprobar_json(self.client.get(self.url, {"anio": anio}), 200)
+                self.assertEqual([r["fecha_inicio"] for r in datos["resultados"]], [limite.isoformat()])
+
+    def test_filtro_anio_pagina_resultados_propios_ordenados_sin_count(self):
+        empate = self.crear(self.a, 12)
+        instante = datetime(2026, 12, 7, tzinfo=UTC)
+        SolicitudVacaciones.objects.filter(pk__in=[self.a1.pk, empate.pk]).update(
+            fecha_solicitud=instante
+        )
+        SolicitudVacaciones.objects.create(
+            empleado=self.a, fecha_inicio=date(2028, 1, 1),
+            fecha_termino=date(2028, 1, 1), motivo="ficticio",
+        )
+        self.client.force_login(self.a)
+        for pagina, fechas, hay_mas in (
+            (1, ["2027-01-12"], True), (2, ["2027-01-11"], False), (3, [], False),
+        ):
+            with self.subTest(pagina=pagina):
+                with CaptureQueriesContext(connection) as captura:
+                    respuesta = self.client.get(self.url, {"anio": "2027", "pagina": pagina, "tamano": 1})
+                consulta, = self.consultas_de_solicitudes(captura)
+                self.assertNotRegex(consulta.upper(), r"\bCOUNT\s*\(")
+                self.assertRegex(consulta.upper(), r"\bLIMIT\s+2\b")
+                datos = self.comprobar_json(respuesta, 200)
+                self.assertEqual([r["fecha_inicio"] for r in datos["resultados"]], fechas)
+                self.assertEqual(
+                    datos["paginacion"], {"pagina": pagina, "tamano": 1, "hay_mas": hay_mas}
+                )
+
+    def test_filtro_anio_conserva_aislamiento_incluso_para_roles_privilegiados(self):
+        for usuario, propia in (
+            (self.a, self.a1), (self.b, self.b1),
+            (self.staff, self.staff1), (self.superusuario, self.super1),
+        ):
+            with self.subTest(usuario=usuario.username):
+                self.client.force_login(usuario)
+                datos = self.comprobar_json(self.client.get(self.url, {"anio": "2027"}), 200)
+                self.assertEqual([r["fecha_inicio"] for r in datos["resultados"]],
+                                 [propia.fecha_inicio.isoformat()])
+                self.client.logout()
+
+    def test_filtro_anio_exige_sesion_valida(self):
+        for cookie in (None, "sesion-invalida"):
+            with self.subTest(cookie=cookie):
+                if cookie:
+                    self.client.cookies[settings.SESSION_COOKIE_NAME] = cookie
+                respuesta = self.client.get(self.url, {"anio": "2027"})
+                self.comprobar_error(
+                    respuesta, 403, "autenticacion_requerida", "Debes iniciar sesi\u00f3n."
+                )
+
+    def test_filtro_anio_rechaza_entradas_invalidas_sin_consultar_solicitudes(self):
+        self.client.force_login(self.a)
+        marca = "valor-ficticio-no-reflejado"
+        casos = [
+            [("anio", valor)]
+            for valor in ("", "0000", "027", "02027", marca, "2027.0", "-027", "+027",
+                          " 027", "2027 ", "\u0662\u0660\u0662\u0667", "9" * 100)
+        ] + [
+            [("anio", "2027"), (nombre, valor)]
+            for nombre, valor in (
+                ("anio", "2027"), ("anio", "2028"), ("empleado", self.b.pk),
+                ("empleado_id", self.b.pk), ("id", self.b1.pk), ("desconocido", marca),
+            )
+        ]
+        for parametros in casos:
+            with self.subTest(parametros=parametros):
+                with CaptureQueriesContext(connection) as captura:
+                    respuesta = self.client.get(f"{self.url}?{urlencode(parametros)}")
+                self.assertEqual(self.consultas_de_solicitudes(captura), [])
+                self.comprobar_error(
+                    respuesta, 400, "parametros_invalidos",
+                    "Los par\u00e1metros de consulta no son v\u00e1lidos.",
+                    valor_reflejado=marca,
+                )
+
+    def test_head_con_filtro_anio_conserva_cabeceras_y_cuerpo_vacio(self):
+        self.client.force_login(self.a)
+        for anio, status in (("2027", 200), ("0000", 400)):
+            with self.subTest(anio=anio):
+                get = self.client.get(self.url, {"anio": anio})
+                head = self.client.head(self.url, {"anio": anio})
+                self.comprobar_json(get, status)
+                self.assertEqual(head.status_code, status)
+                self.assertEqual(head.content, b"")
+                self.assertEqual(head["Content-Length"], str(len(get.content)))
+                for cabecera in ("Content-Type", "Cache-Control"):
+                    self.assertEqual(head[cabecera], get[cabecera])
