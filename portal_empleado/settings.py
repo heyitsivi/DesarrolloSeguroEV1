@@ -31,9 +31,50 @@ load_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DJANGO_ENV = os.environ.get("DJANGO_ENV")
 
-ALLOWED_HOSTS = []
+if DJANGO_ENV not in {"local", "ci", "production"}:
+    raise ValueError("DJANGO_ENV no valido")
+
+DEBUG = DJANGO_ENV == "local"
+
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.environ.get(
+        "DJANGO_ALLOWED_HOSTS",
+        "localhost,127.0.0.1" if DJANGO_ENV == "local" else ""
+    ).split(",")
+    if host.strip()
+]
+
+if DJANGO_ENV == "production":
+    if not ALLOWED_HOSTS or any("*" in h or h.startswith(".") for h in ALLOWED_HOSTS):
+        raise ValueError("Hosts de produccion no validos")
+
+SESSION_COOKIE_SECURE = DJANGO_ENV == "production"
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+
+CSRF_COOKIE_SECURE = DJANGO_ENV == "production"
+CSRF_COOKIE_SAMESITE = "Lax"
+
+SECURE_SSL_REDIRECT = DJANGO_ENV == "production"
+
+# Trust proxy only when explicitly enabled.
+SECURE_PROXY_SSL_HEADER = (
+    ("HTTP_X_FORWARDED_PROTO", "https")
+    if DJANGO_ENV == "production"
+    and os.environ.get("DJANGO_TRUST_PROXY") == "1"
+    else None
+)
+
+SECURE_HSTS_SECONDS = 300 if DJANGO_ENV == "production" else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+SECURE_HSTS_PRELOAD = False
+
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "same-origin"
+X_FRAME_OPTIONS = "DENY"
 
 
 # Application definition
@@ -51,6 +92,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.middleware.csp.ContentSecurityPolicyMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -118,12 +160,56 @@ WSGI_APPLICATION = 'portal_empleado.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+if DJANGO_ENV == "local":
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+        }
     }
-}
+else:
+    import dj_database_url
+
+    if DJANGO_ENV == "ci" and os.environ.get("DJANGO_DATABASE_URL"):
+        raise ValueError("Credenciales productivas prohibidas en CI")
+
+    db_var = (
+        "DJANGO_CI_DATABASE_URL"
+        if DJANGO_ENV == "ci"
+        else "DJANGO_DATABASE_URL"
+    )
+
+    db_url = os.environ.get(db_var)
+
+    if not db_url:
+        raise ValueError("Conexion PostgreSQL obligatoria")
+
+    try:
+        db = dj_database_url.parse(db_url, conn_max_age=0)
+    except Exception:
+        raise ValueError("Configuracion PostgreSQL invalida") from None
+
+    if db["ENGINE"] != "django.db.backends.postgresql":
+        raise ValueError("Motor PostgreSQL obligatorio")
+
+    if not all(db.get(k) for k in ("HOST", "NAME", "USER", "PASSWORD")):
+        raise ValueError("Configuracion PostgreSQL incompleta")
+
+    options = db.setdefault("OPTIONS", {})
+
+    if set(options) - {"sslmode"}:
+        raise ValueError("Opciones PostgreSQL no autorizadas")
+
+    if DJANGO_ENV == "ci":
+        if db["HOST"] != "127.0.0.1" or db["NAME"] != "ev4_ci":
+            raise ValueError("Base CI no autorizada")
+    else:
+        mode = options.get("sslmode", "require")
+        if mode not in {"require", "verify-full"}:
+            raise ValueError("TLS obligatorio en produccion")
+        options["sslmode"] = mode
+
+    DATABASES = {"default": db}
 
 
 # Password validation
@@ -160,7 +246,18 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+if DJANGO_ENV == "production":
+    STORAGES = {
+        "default": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+        },
+        "staticfiles": {
+            "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+        },
+    }
 
 
 # Email
@@ -174,3 +271,8 @@ MAILERS = {
 LOGIN_URL = '/login/'
 LOGIN_REDIRECT_URL = '/perfil/'
 LOGOUT_REDIRECT_URL = '/login/'
+
+
+# Disable email delivery in production.
+if DJANGO_ENV == "production":
+    MAILERS = {}

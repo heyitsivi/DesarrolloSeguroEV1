@@ -20,3 +20,8 @@ db.sqlite3
 # Archivos del sistema
 .DS_Store
 Thumbs.db
+
+/staticfiles/
+/.scannerwork/
+/-files .scannerwork
+/bandit-report.json
