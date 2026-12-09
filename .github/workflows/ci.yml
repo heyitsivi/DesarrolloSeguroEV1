@@ -96,7 +96,7 @@ jobs:
           p = Path("bandit-report.json")
           r = subprocess.run([
               sys.executable, "-m", "bandit", "-r",
-              "empleados", "vacaciones", "portal_empleado", "manage.py",
+              "empleados", "vacaciones", "liquidaciones", "portal_empleado", "manage.py",
               "-f", "json", "-o", str(p)
           ])
 
