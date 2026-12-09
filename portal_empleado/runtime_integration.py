@@ -242,6 +242,23 @@ def web_flows(mode):
             api = client.get("/api/v1/vacaciones/", secure=True)
             self.assertEqual(api.status_code, 200)
             self.assertEqual([row["fecha_inicio"] for row in api.json()["resultados"]], ["2027-02-01"])
+            for anio, fechas in (("2027", ["2027-02-01"]), ("2026", [])):
+                with self.subTest(anio=anio):
+                    filtrada = client.get("/api/v1/vacaciones/", {"anio": anio}, secure=True)
+                    self.assertEqual(filtrada.status_code, 200)
+                    self.assertEqual(filtrada["Cache-Control"], "private, no-store")
+                    datos = filtrada.json()
+                    self.assertEqual(set(datos), {"resultados", "paginacion"})
+                    self.assertEqual([fila["fecha_inicio"] for fila in datos["resultados"]], fechas)
+                    self.assertEqual(
+                        datos["paginacion"], {"pagina": 1, "tamano": 20, "hay_mas": False}
+                    )
+                    for fila in datos["resultados"]:
+                        self.assertEqual(set(fila), {"fecha_inicio", "fecha_termino", "fecha_solicitud"})
+            invalida = client.get("/api/v1/vacaciones/", {"anio": "0000"}, secure=True)
+            self.assertEqual(invalida.status_code, 400)
+            self.assertEqual(invalida["Cache-Control"], "private, no-store")
+            self.assertEqual(invalida.json()["error"]["codigo"], "parametros_invalidos")
             self.assertEqual(post("/logout/").status_code, 302)
             self.assertEqual(client.get("/api/v1/vacaciones/", secure=True).status_code, 403)
 
