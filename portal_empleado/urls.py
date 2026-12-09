@@ -6,6 +6,7 @@ from django.contrib.auth import views as auth_views
 from django.urls import include, path
 from django.views.generic import RedirectView
 
+
 urlpatterns = [
     # Redirigir la página principal al login
     path(
@@ -29,10 +30,10 @@ urlpatterns = [
         name='login'
     ),
 
+    # Rutas del módulo de vacaciones
     path('vacaciones/', include('vacaciones.urls')),
 
     # Cierre de sesión
-
     path(
         'logout/',
         auth_views.LogoutView.as_view(),
@@ -43,8 +44,10 @@ urlpatterns = [
     path('', include('empleados.urls')),
 ]
 
-# Archivos estáticos durante el desarrollo
-urlpatterns += static(
-    settings.STATIC_URL,
-    document_root=settings.BASE_DIR / 'empleados' / 'static'
-)
+
+# Servir archivos estáticos durante el desarrollo
+if settings.DEBUG:
+    urlpatterns += static(
+        settings.STATIC_URL,
+        document_root=settings.BASE_DIR / 'empleados' / 'static'
+    )

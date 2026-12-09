@@ -1,0 +1,225 @@
+name: EV4 DevSecOps CI
+
+'on':
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  security-gate:
+    name: Security Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: ev4_ci
+          POSTGRES_USER: ev4_ci
+          POSTGRES_PASSWORD: ci-only-fictitious
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ev4_ci -d ev4_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DJANGO_ENV: ci
+      DJANGO_ALLOWED_HOSTS: testserver,localhost
+      DJANGO_DATABASE_URL: ""
+      DJANGO_CI_DATABASE_URL: postgresql://ev4_ci:ci-only-fictitious@127.0.0.1:5432/ev4_ci
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Configure Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.6'
+
+      - name: Install dependencies
+        id: dependencies
+        run: |
+          python -m pip install -r requirements.txt -r requirements-sast.txt
+          python -m pip check
+
+      - name: Generate temporary test key
+        run: |
+          python - <<'PY'
+          import os, secrets
+
+          key = secrets.token_urlsafe(64)
+          print("::add-mask::" + key)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("DJANGO_SECRET_KEY=" + key + "\n")
+          PY
+
+      - name: Django checks
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+
+      - name: Django tests with PostgreSQL
+        run: python manage.py test --verbosity 2
+
+      - name: Production configuration smoke test
+        env:
+          DJANGO_ENV: production
+          DJANGO_ALLOWED_HOSTS: portal.example.invalid
+          DJANGO_DATABASE_URL: postgresql://test:test@127.0.0.1:1/ev4_prod?sslmode=require
+          DJANGO_TRUST_PROXY: "0"
+        run: |
+          bash -n build.sh
+          bash -n start.sh
+          python manage.py check --deploy --fail-level ERROR
+          python manage.py collectstatic --noinput
+
+      - name: Bandit SAST
+        id: sast
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          python - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          p = Path("bandit-report.json")
+          r = subprocess.run([
+              sys.executable, "-m", "bandit", "-r",
+              "empleados", "vacaciones", "portal_empleado", "manage.py",
+              "-f", "json", "-o", str(p)
+          ])
+
+          if r.returncode not in (0, 1) or not p.is_file():
+              sys.exit(1)
+
+          data = json.loads(p.read_text())
+          findings = data["results"]
+          blocked = any(
+              x["issue_severity"] in ("MEDIUM", "HIGH")
+              for x in findings
+          )
+          consistent = r.returncode == (1 if findings else 0)
+          safe_report = {
+              "results": [
+                  {k: x[k] for k in (
+                      "test_id", "test_name", "filename",
+                      "line_number", "issue_severity",
+                      "issue_confidence"
+                  )}
+                  for x in findings
+              ],
+              "scan_errors": len(data["errors"]),
+              "blocked": bool(blocked or data["errors"] or not consistent)
+          }
+          Path("bandit-public-report.json").write_text(
+              json.dumps(safe_report, indent=2)
+          )
+          sys.exit(1 if safe_report["blocked"] else 0)
+          PY
+
+      - name: Upload SAST report
+        if: always() && steps.sast.outcome != 'skipped'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: bandit-security-report
+          path: bandit-public-report.json
+          retention-days: 14
+          if-no-files-found: error
+
+  deploy-production:
+    name: Deploy Production
+    needs: security-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.security-gate.result == 'success' && vars.RENDER_CD_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: ev4-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Deploy verified commit
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time, re
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError, URLError
+
+          key = os.environ.get("RENDER_API_KEY")
+          service = os.environ.get("RENDER_SERVICE_ID", "")
+          sha = os.environ.get("DEPLOY_SHA", "")
+
+          if not key or not re.fullmatch(r"srv-[a-z0-9]+", service):
+              raise SystemExit("Render configuration missing or invalid")
+
+          if not re.fullmatch(r"[a-f0-9]{40}", sha):
+              raise SystemExit("Invalid commit SHA")
+
+          base = f"https://api.render.com/v1/services/{service}/deploys"
+
+          def call(url, payload=None):
+              req = Request(
+                  url,
+                  data=json.dumps(payload).encode() if payload else None,
+                  headers={
+                      "Authorization": "Bearer " + key,
+                      "Content-Type": "application/json",
+                      "Accept": "application/json"
+                  }
+              )
+              try:
+                  with urlopen(req, timeout=30) as response:
+                      return json.load(response)
+              except HTTPError as e:
+                  raise SystemExit(f"Render HTTP error: {e.code}") from None
+              except URLError:
+                  raise SystemExit("Render connection error") from None
+
+          deploy = call(base, {"commitId": sha})
+          deploy_id = deploy["id"]
+
+          if not re.fullmatch(r"dep-[a-z0-9]+", deploy_id):
+              raise SystemExit("Invalid deploy ID")
+
+          print("Deploy requested:", deploy_id)
+          print("Expected SHA:", sha)
+
+          deadline = time.monotonic() + 1500
+
+          while time.monotonic() < deadline:
+              result = call(f"{base}/{deploy_id}")
+              status = result["status"]
+              print("Deploy status:", status, flush=True)
+
+              if status == "live":
+                  if result.get("commit", {}).get("id") != sha:
+                      raise SystemExit("Deployed SHA mismatch")
+                  print("DEPLOYMENT VERIFIED")
+                  break
+
+              if status not in {
+                  "created", "queued", "build_in_progress",
+                  "pre_deploy_in_progress", "update_in_progress"
+              }:
+                  raise SystemExit("Deployment failed")
+
+              time.sleep(20)
+          else:
+              raise SystemExit("Deployment verification timeout")
+          PY
