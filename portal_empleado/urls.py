@@ -32,6 +32,7 @@ urlpatterns = [
 
     # Rutas del módulo de vacaciones
     path('vacaciones/', include('vacaciones.urls')),
+    path('liquidaciones/', include('liquidaciones.urls')),
 
     # Cierre de sesión
     path(
